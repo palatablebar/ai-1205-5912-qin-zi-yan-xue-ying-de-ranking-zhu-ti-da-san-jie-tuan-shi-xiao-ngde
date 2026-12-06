@@ -156,16 +156,22 @@ class TestEndToEndStudyCampRank(unittest.TestCase):
             httpd.server_close()
 
     def test_cross_module_config_hash_propagation_after_circuit_break(self) -> None:
-        """OOD-heavy batch triggers circuit breaker and propagates new hash to M3, M4, and M7."""
+        """Sustained OOD bursts trip the breaker and propagate new hash to M3, M4, and M7."""
         runtime = CampRerankRuntime(db_path=self.db_path)
         initial_hash = runtime.strategy_store.get_active_strategy().config_hash
         dirty = json.loads((self.root / "sample_data" / "dirty_camp_edge_cases.json").read_text(encoding="utf-8"))
-        # Send only the extreme OOD camp so ood_ratio = 1.0 > 0.65
+        # Send only the extreme OOD camp so ood_ratio = 1.0 > 0.65 every session.
         ood_only = [c for c in dirty["dirty_camps"] if c["camp_id"] == "CAMP-DIRTY-OOD"]
-        res = runtime.rerank(
-            raw_camps=ood_only,
-            raw_session={"session_id": "S-CB", "query_now_ts": "2026-12-05T10:00:00Z", "slate_size": 3},
-        )
+        session = {"session_id": "S-CB", "query_now_ts": "2026-12-05T10:00:00Z", "slate_size": 3}
+
+        # A single anomalous session is not enough to confirm a real burst.
+        first = runtime.rerank(raw_camps=ood_only, raw_session=session)
+        self.assertTrue(first["circuit_tripped"])
+        self.assertIsNone(first["circuit_receipt"])
+        self.assertEqual(runtime.strategy_store.get_active_strategy().config_hash, initial_hash)
+
+        # The second consecutive anomalous session confirms and switches fallback.
+        res = runtime.rerank(raw_camps=ood_only, raw_session=session)
         self.assertTrue(res["circuit_tripped"])
         self.assertIsNotNone(res["circuit_receipt"])
         new_hash = res["config_hash"]
@@ -173,6 +179,28 @@ class TestEndToEndStudyCampRank(unittest.TestCase):
         self.assertEqual(runtime.scatter_guard.config_hash, new_hash)
         self.assertEqual(runtime.cutoff_timer.config_hash, new_hash)
         self.assertEqual(runtime.rank_archive.config_hash, new_hash)
+
+    def test_single_anomaly_does_not_degrade_later_healthy_sessions(self) -> None:
+        """One degrading session leaves the next healthy session on the normal strategy."""
+        runtime = CampRerankRuntime(db_path=self.db_path)
+        initial_hash = runtime.strategy_store.get_active_strategy().config_hash
+        dirty = json.loads((self.root / "sample_data" / "dirty_camp_edge_cases.json").read_text(encoding="utf-8"))
+        ood_only = [c for c in dirty["dirty_camps"] if c["camp_id"] == "CAMP-DIRTY-OOD"]
+        ood_res = runtime.rerank(
+            raw_camps=ood_only,
+            raw_session={"session_id": "S-ONE-OOD", "query_now_ts": "2026-12-05T10:00:00Z", "slate_size": 3},
+        )
+        self.assertTrue(ood_res["circuit_tripped"])
+        self.assertIsNone(ood_res["circuit_receipt"])
+
+        catalog = json.loads((self.root / "sample_data" / "study_camp_catalog.json").read_text(encoding="utf-8"))
+        sessions = json.loads((self.root / "sample_data" / "parent_search_sessions.json").read_text(encoding="utf-8"))
+        healthy = runtime.rerank(raw_camps=catalog["camps"], raw_session=sessions["sessions"][0])
+        self.assertFalse(healthy["circuit_tripped"])
+        self.assertIsNone(healthy["circuit_receipt"])
+        self.assertEqual(healthy["config_hash"], initial_hash)
+        self.assertEqual(runtime.strategy_store.get_active_strategy().config_hash, initial_hash)
+        self.assertEqual(runtime.strategy_store.consecutive_anomalies, 0)
 
     def test_http_server_rejects_bad_json_and_unknown_routes(self) -> None:
         """HTTP server returns 400 on invalid body and 404 on unknown routes."""
@@ -193,3 +221,57 @@ class TestEndToEndStudyCampRank(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class TestConcurrentPublishConsistency(unittest.TestCase):
+    """A slate must be scored, reranked, and archived with a single strategy version."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp_dir.name) / "concurrent.db"
+        self.root = Path(__file__).resolve().parents[1]
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def test_slate_and_archive_share_one_version_under_concurrent_publish(self) -> None:
+        """Publishing v2 mid-flight does not let one slate mix two config versions."""
+        from study_camp_rank.camp_strategy_store import StrategyPublishRequest
+
+        runtime = CampRerankRuntime(db_path=self.db_path)
+        catalog = json.loads((self.root / "sample_data" / "study_camp_catalog.json").read_text(encoding="utf-8"))
+        sessions = json.loads((self.root / "sample_data" / "parent_search_sessions.json").read_text(encoding="utf-8"))
+        session = sessions["sessions"][0]
+
+        original_scatter = runtime.scatter_guard.rerank_with_config
+
+        def publish_between_boost_and_scatter(*args, **kwargs):
+            # Simulate a concurrent operator publish landing after M2/M4 but before M3.
+            runtime.strategy_store.publish_strategy(
+                StrategyPublishRequest(
+                    expected_version=runtime.strategy_store.get_active_strategy().revision,
+                    strategy_name="race_v2",
+                    params={"scatter_guard": {"scatter_window": 4}},
+                )
+            )
+            return original_scatter(*args, **kwargs)
+
+        runtime.scatter_guard.rerank_with_config = publish_between_boost_and_scatter
+        try:
+            res = runtime.rerank(raw_camps=catalog["camps"], raw_session=session)
+        finally:
+            runtime.scatter_guard.rerank_with_config = original_scatter
+
+        # Slate, quota, scatter, and archive all stamp the pre-publish version.
+        stamped = res["config_hash"]
+        archived = runtime.rank_archive.list_recent(limit=1)[0]
+        self.assertEqual(archived.config_hash, stamped)
+        self.assertEqual(archived.strategy_revision, res["strategy_revision"])
+        for slot in res["ranked_slots"]:
+            self.assertEqual(slot["config_hash"], stamped)
+        self.assertEqual(res["quota_plan"]["target_allocated_total"], res["quota_plan"]["actual_allocated_total"])
+
+        # The publish did advance the live head, proving the archive kept the slate version.
+        active_after = runtime.strategy_store.get_active_strategy()
+        self.assertNotEqual(active_after.config_hash, stamped)
+        self.assertEqual(active_after.revision, res["strategy_revision"] + 1)

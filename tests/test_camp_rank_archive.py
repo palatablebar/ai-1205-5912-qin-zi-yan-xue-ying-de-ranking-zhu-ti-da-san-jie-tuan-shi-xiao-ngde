@@ -126,3 +126,84 @@ class TestCampRankArchive(unittest.TestCase):
         recent = self.archive.list_recent(limit=2)
         self.assertEqual([r.archive_id for r in recent], [e3.archive_id, e2.archive_id])
         self.assertNotEqual(e1.archive_id, e2.archive_id)
+
+
+class TestArchivePinnedVersion(unittest.TestCase):
+    """Archive records and exports must reflect the version a slate actually used."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db = CampWalDatabase(db_path=Path(self.tmp_dir.name) / "archive_pin.db")
+        self.encoder = CampProfileEncoderService()
+        self.estimator = ParentClickEstimatorService()
+        self.timer = CutoffBoostTimerService(config_hash="pin-hash-1")
+        self.conserver = GroupSeatConserverService()
+        self.scatter = SubjectScatterGuardService(config_hash="pin-hash-1")
+        self.archive = CampRankArchiveService(
+            db=self.db, config_hash="pin-hash-1", strategy_revision=1
+        )
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def _run(self):
+        session = self.encoder.encode_session(
+            {"session_id": "S-PIN", "query_now_ts": "2026-12-05T10:00:00Z", "slate_size": 2}
+        )
+        batch = self.encoder.encode_catalog(
+            [
+                {
+                    "camp_id": "P-1",
+                    "subject_theme": "astronomy",
+                    "remaining_seats": 2,
+                    "open_ts": "2026-12-01T00:00:00Z",
+                    "cutoff_ts": "2026-12-05T12:10:00Z",
+                },
+                {
+                    "camp_id": "P-2",
+                    "subject_theme": "natural_history",
+                    "remaining_seats": 3,
+                    "open_ts": "2026-12-01T00:00:00Z",
+                    "cutoff_ts": "2026-12-05T13:10:00Z",
+                },
+            ]
+        )
+        est = self.estimator.estimate(batch, session)
+        cutoff = self.timer.evaluate_batch(est, session)
+        quota = self.conserver.plan_quotas(cutoff, session)
+        scattered = self.scatter.rerank(cutoff, quota)
+        return session, cutoff, quota, scattered
+
+    def test_archive_keeps_slate_version_after_concurrent_broadcast(self) -> None:
+        """A slate built on v1 archives and exports as v1 even if head moved to v2."""
+        session, cutoff, quota, scattered = self._run()
+        self.archive.apply_strategy_config("pin-hash-2", {}, revision=2)
+        entry = self.archive.archive_rerank(
+            session,
+            cutoff,
+            quota,
+            scattered,
+            strategy_revision=1,
+            config_hash="pin-hash-1",
+        )
+        self.assertEqual(entry.config_hash, "pin-hash-1")
+        self.assertEqual(entry.strategy_revision, 1)
+        snapshot = self.archive.export_snapshot(
+            entry.archive_id, Path(self.tmp_dir.name) / "pinned.json"
+        )
+        payload = json.loads(snapshot.read_text(encoding="utf-8"))
+        self.assertEqual(payload["config_hash"], "pin-hash-1")
+        self.assertEqual(payload["strategy_revision"], 1)
+
+    def test_archive_rejects_pinned_version_that_disagrees_with_slate(self) -> None:
+        """Pinning a config_hash different from the slate must still be refused."""
+        session, cutoff, quota, scattered = self._run()
+        with self.assertRaises(ConfigHashMismatchError):
+            self.archive.archive_rerank(
+                session,
+                cutoff,
+                quota,
+                scattered,
+                strategy_revision=9,
+                config_hash="pin-hash-OTHER",
+            )

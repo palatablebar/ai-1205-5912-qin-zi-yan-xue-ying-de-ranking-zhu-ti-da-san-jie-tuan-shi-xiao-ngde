@@ -173,3 +173,50 @@ class TestCutoffBoostTimer(unittest.TestCase):
         res = self.timer.evaluate_batch(est, self.session)
         self.assertTrue(res.degraded_mode)
         self.assertEqual(len(res.eligible_items), 0)
+
+
+class TestCutoffExcludesUnscoredCamps(unittest.TestCase):
+    """Camps excluded before scoring still surface as structured exclusions."""
+
+    def setUp(self) -> None:
+        self.encoder = CampProfileEncoderService()
+        self.estimator = ParentClickEstimatorService()
+        self.timer = CutoffBoostTimerService(config_hash="timer-v1")
+        self.session = self.encoder.encode_session(
+            {"session_id": "S-UNSCORED", "query_now_ts": "2026-12-05T10:00:00Z", "slate_size": 4}
+        )
+
+    def test_unscored_expired_and_sold_out_appear_as_exclusions(self) -> None:
+        """Pre-scoring filters land in excluded_items with the right window_status."""
+        batch = self.encoder.encode_catalog(
+            [
+                {
+                    "camp_id": "ACTIVE",
+                    "subject_theme": "astronomy",
+                    "remaining_seats": 2,
+                    "open_ts": "2026-12-01T00:00:00Z",
+                    "cutoff_ts": "2026-12-05T12:00:00Z",
+                    "price_yuan": 450.0,
+                },
+                {
+                    "camp_id": "EXPIRED",
+                    "subject_theme": "astronomy",
+                    "remaining_seats": 2,
+                    "open_ts": "2026-12-01T00:00:00Z",
+                    "cutoff_ts": "2026-12-05T09:30:00Z",
+                    "price_yuan": 19500.0,
+                },
+                {
+                    "camp_id": "SOLD-OUT",
+                    "subject_theme": "natural_history",
+                    "remaining_seats": 0,
+                    "open_ts": "2026-12-01T00:00:00Z",
+                    "cutoff_ts": "2026-12-05T13:00:00Z",
+                },
+            ]
+        )
+        est = self.estimator.estimate(batch, self.session)
+        res = self.timer.evaluate_batch(est, self.session)
+        self.assertEqual([item.camp_id for item in res.eligible_items], ["ACTIVE"])
+        statuses = {item.camp_id: item.window_status for item in res.excluded_items}
+        self.assertEqual(statuses, {"EXPIRED": "expired", "SOLD-OUT": "sold_out"})

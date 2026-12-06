@@ -92,6 +92,40 @@ def assess_ood_risk(
     return round(composite_z, 4), ood_rejected, tuple(reasons)
 
 
+def is_bookable(profile: NormalizedCampProfile, now_epoch: float) -> bool:
+    """Return whether a camp is inside [open, cutoff) and still has seats.
+
+    Expired, not-yet-open, and sold-out camps are not recommendable, so they must
+    neither be precision-scored nor counted toward the OOD circuit ratio.
+    """
+    return (
+        now_epoch >= profile.open_epoch
+        and now_epoch < profile.cutoff_epoch
+        and profile.remaining_seats > 0
+    )
+
+
+def build_unscored_estimate_item(profile: NormalizedCampProfile) -> ParentClickEstimateItem:
+    """Build a zero-score placeholder for a camp excluded before precision scoring."""
+    return ParentClickEstimateItem(
+        profile=profile,
+        raw_logit=0.0,
+        calibrated_logit=0.0,
+        softmax_prob=0.0,
+        predicted_ctr=0.0,
+        predicted_group_cvr=0.0,
+        position_propensity=0.0,
+        ips_weight=0.0,
+        snips_weight=0.0,
+        age_match_score=0.0,
+        subject_affinity_score=0.0,
+        ood_z_score=0.0,
+        ood_rejected=False,
+        ood_reasons=("not_bookable",),
+        estimator_score=0.0,
+    )
+
+
 def score_camp_candidates(
     profiles: Sequence[NormalizedCampProfile],
     session: ParentSessionContext,
@@ -111,9 +145,12 @@ def score_camp_candidates(
             degraded_reason="empty_profile_batch",
         )
 
+    unscored = [prof for prof in profiles if not is_bookable(prof, session.query_now_epoch)]
+    scoreable = [prof for prof in profiles if is_bookable(prof, session.query_now_epoch)]
+
     staged: list[dict[str, object]] = []
     ips_weights: list[float] = []
-    for prof in profiles:
+    for prof in scoreable:
         raw_propensity, ips_w = compute_ips_propensity_weight(
             prof.logged_position,
             alpha=config.position_decay_alpha,
@@ -163,7 +200,7 @@ def score_camp_candidates(
             }
         )
 
-    mean_ips = sum(ips_weights) / float(len(ips_weights))
+    mean_ips = sum(ips_weights) / float(len(ips_weights)) if ips_weights else 1.0
     calibrated_logits = [float(entry["calibrated_logit"]) for entry in staged]  # type: ignore[arg-type]
     probs = max_shifted_softmax(calibrated_logits, temperature=safe_temp)
 
@@ -196,14 +233,23 @@ def score_camp_candidates(
             )
         )
 
-    ood_ratio = ood_count / float(len(items))
+    ood_ratio = ood_count / float(len(items)) if items else 0.0
     circuit_tripped = ood_ratio > max_ood_ratio
+    # No scoreable candidate means nothing to protect with a fallback strategy.
+    no_scored = len(items) == 0
     return ParentClickEstimateBatch(
         items=tuple(items),
         temperature_used=safe_temp,
         ood_count=ood_count,
         ood_ratio=round(ood_ratio, 4),
         circuit_tripped=circuit_tripped,
-        degraded_mode=circuit_tripped,
-        degraded_reason="ood_ratio_circuit_tripped" if circuit_tripped else "",
+        degraded_mode=circuit_tripped or no_scored,
+        degraded_reason=(
+            "ood_ratio_circuit_tripped"
+            if circuit_tripped
+            else ("no_bookable_candidates" if no_scored else "")
+        ),
+        scored_count=len(items),
+        unscored_count=len(unscored),
+        unscored_profiles=tuple(unscored),
     )

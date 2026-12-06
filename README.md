@@ -20,7 +20,7 @@
 │   ├── camp_strategy_store/  # M6: WAL 乐观锁发版/回滚与 config_hash 广播
 │   ├── cli.py                # CLI 入口 (demo / degraded / rerank-camps / update-strategy)
 │   └── server.py             # ThreadingHTTPServer REST 服务
-└── tests/                    # 7 个模块单测 + 1 个端到端集成测试（共 48 项测试）
+└── tests/                    # 7 个模块单测 + 端到端/并发集成测试（共 58 项测试）
 ```
 
 ## 快速验证（本地 Python 3.11+）

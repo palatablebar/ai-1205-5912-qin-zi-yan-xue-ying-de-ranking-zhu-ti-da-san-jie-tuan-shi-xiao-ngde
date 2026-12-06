@@ -18,6 +18,20 @@ from study_camp_rank.parent_click_estimator.contracts import (
 )
 
 
+def resolve_estimator_config(
+    base: EstimatorConfig,
+    raw_params: dict[str, Any],
+) -> EstimatorConfig:
+    """Merge a strategy parameter patch into a validated frozen estimator config."""
+    merged = base.to_dict()
+    for key in merged:
+        if key in raw_params:
+            merged[key] = float(raw_params[key])
+    merged["temperature"] = max(0.05, float(merged["temperature"]))
+    merged["min_propensity_clip"] = min(0.95, max(0.01, float(merged["min_propensity_clip"])))
+    return EstimatorConfig(**merged)
+
+
 class ParentClickEstimatorService:
     """Computes IPS-debiased, temperature-calibrated, OOD-guarded camp scores."""
 
@@ -33,27 +47,39 @@ class ParentClickEstimatorService:
     def config(self) -> EstimatorConfig:
         return self._config
 
+    @property
+    def max_ood_ratio(self) -> float:
+        return self._max_ood_ratio
+
+    def resolve_config(
+        self,
+        raw_params: dict[str, Any],
+        base: EstimatorConfig | None = None,
+    ) -> EstimatorConfig:
+        """Return an immutable estimator config without mutating this service."""
+        return resolve_estimator_config(base or self._config, raw_params)
+
     def update_config(self, raw_params: dict[str, Any]) -> EstimatorConfig:
         """Update estimator calibration settings from a strategy parameter payload."""
-        merged = self._config.to_dict()
-        for key in merged:
-            if key in raw_params:
-                merged[key] = float(raw_params[key])
-        merged["temperature"] = max(0.05, float(merged["temperature"]))
-        merged["min_propensity_clip"] = min(0.95, max(0.01, float(merged["min_propensity_clip"])))
-        self._config = EstimatorConfig(**merged)
+        self._config = resolve_estimator_config(self._config, raw_params)
         return self._config
 
     def estimate(
         self,
         batch: NormalizedCampBatch,
         session: ParentSessionContext,
+        config: EstimatorConfig | None = None,
     ) -> ParentClickEstimateBatch:
-        """Score normalized camp profiles for the parent session."""
+        """Score normalized camp profiles for the parent session.
+
+        ``config`` lets a caller pin an immutable strategy snapshot so one slate is
+        scored with exactly the same version even if a publish lands concurrently.
+        """
+        active_config = config or self._config
         if batch.is_empty:
             return ParentClickEstimateBatch(
                 items=(),
-                temperature_used=self._config.temperature,
+                temperature_used=active_config.temperature,
                 ood_count=0,
                 ood_ratio=0.0,
                 circuit_tripped=False,
@@ -63,7 +89,7 @@ class ParentClickEstimatorService:
         return score_camp_candidates(
             profiles=batch.profiles,
             session=session,
-            config=self._config,
+            config=active_config,
             max_ood_ratio=self._max_ood_ratio,
         )
 

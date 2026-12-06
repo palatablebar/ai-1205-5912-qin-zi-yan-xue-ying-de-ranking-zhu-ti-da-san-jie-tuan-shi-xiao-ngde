@@ -13,21 +13,28 @@
    - 校验 `camp_id` 非空且不重复、`remaining_seats >= 0`、`open_ts < cutoff_ts`；对 `NaN`/`Inf` 数值执行边界钳位。
    - 空输入返回 `is_empty=True, degraded_mode=True` 的空批次对象。
 2. **M2 家长点击与成团估计 (`parent_click_estimator`)**：
+   - 先按 `[open, cutoff)` 与 `remaining_seats > 0` 判定可报名性；已截团、未开团、售罄营地在精排前即被剔除（`unscored_profiles`），**不参与打分，也不计入 `ood_ratio`**。
    - 使用截断逆倾向权重 `w_ips = 1 / max(p(pos), min_propensity_clip)` 消除历史曝光位置偏差。
    - 结合家长子女年龄段匹配、预算匹配与主题偏好计算原始 logit，按 `ood_z_threshold` 检出 OOD 异常项并置为保守先验。
    - 通过局部极值平移 Softmax 与温度系数 `temperature` 生成稳定概率分布。
-   - 若批次 `ood_ratio > max_ood_ratio`，触发熔断标志并通知 M6 切换至保守策略。
+   - `ood_ratio` 仅在可报名候选上统计；若 `ood_ratio > max_ood_ratio`，置 `circuit_tripped=True` 并交由 M6 按**连续异常会话数**确认后再切换保守策略。
+   - 单次异常不切换全局策略；同一会话内对整批提权做保守折损（`total_boost` 缩减至 25%），仅影响当次榜单排序，后续健康会话仍走正常策略。
 3. **M4 截团窗口与成团提权 (`cutoff_boost_timer`)**：
    - 按半开区间 `[open_epoch, cutoff_epoch)` 判定有效性：`now < open` 标记 `not_open`，`now >= cutoff` 标记 `expired`，`remaining_seats <= 0` 标记 `sold_out`。
+   - M2 提前剔除的不可报名营地在此统一落入 `excluded_items`，保证审计排除清单完整。
    - 在 `urgent_horizon_sec` 内按剩余秒数线性计算临近截团提权；距成团门槛 `min_group_size - enrolled_count <= near_group_gap` 叠加成团冲刺提权。
+   - 支持 `evaluate_batch_with_config` 以固定版本快照执行，避免并发发版污染同一榜单。
 4. **M5 主题槽位配额守恒 (`group_seat_conserver`)**：
    - 采用最大余额法按主题权重与供给数分配 `target_total = min(slate_size, eligible_count)` 个槽位，当单主题上限导致未满额时逐轮松弛上限至实际可用供给，确保总分配数严格守恒。
 5. **M3 学科主题打散 (`subject_scatter_guard`)**：
    - 依据 `scatter_window` 滑动历史窗抑制同主题连续出现，优先选择未违反窗口约束的最高分主题候选，在适龄段切换时给予 `age_band_diversity_bonus`。
+   - 支持 `rerank_with_config` 以固定版本快照执行。
 6. **M7 审计档案与原子快照 (`camp_rank_archive`)**：
-   - 校验终排结果携带的 `config_hash` 与当前激活策略一致后写入 SQLite WAL `camp_rank_archives` 表，并支持通过 `tempfile + os.replace` 原子导出 JSON 快照。
+   - 校验终排结果携带的 `config_hash` 与本榜单**实际采用的版本**一致后写入 SQLite WAL `camp_rank_archives` 表；`archive_rerank` 可显式传入 `config_hash` / `strategy_revision`，即使并发发版已推进全局头指针，归档仍记录该榜单实际使用的版本。
+   - 支持通过 `tempfile + os.replace` 原子导出 JSON 快照，导出的 `config_hash`/`strategy_revision` 与归档一致，可直接查到实际采用的版本。
 7. **M6 策略版本库与哈希广播 (`camp_strategy_store`)**：
    - 使用 `BEGIN IMMEDIATE` 与 `expected_version` 乐观锁执行策略发版、回滚与熔断降级，成功后同步向 M3、M4、M7 广播新 `config_hash`。
+   - 熔断采用连续异常确认：`ensure_conservative_fallback` 仅在连续 `confirm_consecutive_sessions`（默认 2）个异常会话后切换，健康会话复位计数；已处于兜底策略时重复触发幂等、不再额外发版；并发触发时重读头指针重试，避免虚假 `OptimisticLockError`。
 
 ## 3. CLI 与 HTTP 接口规范
 

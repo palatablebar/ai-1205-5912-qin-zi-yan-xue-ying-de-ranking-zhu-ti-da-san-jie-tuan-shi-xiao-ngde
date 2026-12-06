@@ -66,6 +66,9 @@ class ParentClickEstimateBatch:
     circuit_tripped: bool
     degraded_mode: bool
     degraded_reason: str = ""
+    scored_count: int = 0
+    unscored_count: int = 0
+    unscored_profiles: tuple[NormalizedCampProfile, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,4 +79,7 @@ class ParentClickEstimateBatch:
             "circuit_tripped": self.circuit_tripped,
             "degraded_mode": self.degraded_mode,
             "degraded_reason": self.degraded_reason,
+            "scored_count": self.scored_count,
+            "unscored_count": self.unscored_count,
+            "unscored_profiles": [prof.to_dict() for prof in self.unscored_profiles],
         }

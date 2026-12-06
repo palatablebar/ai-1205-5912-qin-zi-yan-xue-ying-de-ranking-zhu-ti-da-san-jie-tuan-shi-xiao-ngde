@@ -32,7 +32,12 @@ def build_archive_entry(
     strategy_revision: int,
     active_config_hash: str,
 ) -> CampRankArchiveEntry:
-    """Assemble an immutable audit archive entry from pipeline outputs."""
+    """Assemble an immutable audit archive entry from pipeline outputs.
+
+    ``active_config_hash``/``strategy_revision`` must be the version the slate was
+    actually scored and reranked with, even if a concurrent publish has since
+    advanced the global active revision.
+    """
     excluded_summaries = tuple(
         {
             "camp_id": item.camp_id,

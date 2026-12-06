@@ -35,6 +35,9 @@
 | 置信度校准与分布外拒识 | 温度缩放校准与 OOD 拒识：基于价格、质量与年龄段偏移 Z 分数识别分布外异常营地 | 回落到保守先验分并限制提权幅度 | `src/study_camp_rank/parent_click_estimator/click_group_scorer.py:73` | `tests/test_parent_click_estimator.py::TestParentClickEstimator::test_ood_rejection_and_temperature_clamping` |
 | 多路异构分数融合与位置纠偏 | IPS 曝光位置纠偏与倾向度下界截断：`propensity = max(p(pos) | min_propensity_clip)` 并辅以 SNIPS 归一，避免深位候选权重方差爆炸 | `src/study_camp_rank/parent_click_estimator/click_group_scorer.py:32` | `tests/test_parent_click_estimator.py::TestParentClickEstimator::test_ips_position_debiasing_clip_prevents_explosion` |
 | 版本与参数变更缓存自动失效 | 边界输入与退化状态处理（版本与参数变更缓存自动失效） | 策略 `config_hash` 跨模块广播与失效：M6 发版/回滚/熔断后即时向 M3(`subject_scatter_guard`)、M4(`cutoff_boost_timer`)、M7(`camp_rank_archive`) 广播新哈希并清空旧缓存 | `src/study_camp_rank/camp_strategy_store/service.py:32` | `tests/test_camp_strategy_store.py::TestCampStrategyStore::test_publish_broadcasts_new_config_hash_to_three_modules` |
+| 已截团/售罄营地误入精排与熔断 | 不可报名营地虚高评分、刷高 `ood_ratio` 误触全局降级 | 精排前按 `[open, cutoff)` 与余位剔除，只对可报名候选打分与统计 OOD，提前剔除项统一落入 `excluded_items` | `src/study_camp_rank/parent_click_estimator/click_group_scorer.py:95` | `tests/test_parent_click_estimator.py::TestEstimatorPrecisionExclusion::test_expired_and_sold_out_excluded_from_scores_and_ood_ratio` |
+| 熔断抖动与单次异常误切 | 单次异常即永久降级，拖累后续健康会话；并发触发撞乐观锁 | 连续异常确认：`ensure_conservative_fallback` 仅在连续 N 个异常会话后切换，健康会话复位，重复触发幂等且重读版本重试 | `src/study_camp_rank/camp_strategy_store/circuit_breaker.py:18` | `tests/test_camp_strategy_store.py::TestCircuitBreakerDebounce::test_consecutive_anomalies_confirm_single_fallback_revision` |
+| 并发发版下榜单版本漂移 | 同一榜单打分/重排/归档跨版本，归档拒绝或记录错版本 | 请求开始时取一份不可变策略快照，M2/M4/M5/M3 用同一快照执行；归档显式传入该榜单实际 `config_hash`/`strategy_revision` | `src/study_camp_rank/cli.py:93` | `tests/test_end_to_end.py::TestConcurrentPublishConsistency::test_slate_and_archive_share_one_version_under_concurrent_publish` |
 
 ## 4. 核心不变式与一致性约束
 

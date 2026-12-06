@@ -128,3 +128,55 @@ class TestCampStrategyStore(unittest.TestCase):
         )
         history = self.store.list_revisions(limit=10)
         self.assertEqual([r.revision for r in history], [2, 1])
+
+
+class TestCircuitBreakerDebounce(unittest.TestCase):
+    """Conservative fallback requires consecutive anomalies and stays idempotent."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db = CampWalDatabase(db_path=Path(self.tmp_dir.name) / "breaker_test.db")
+        self.scatter = SubjectScatterGuardService()
+        self.timer = CutoffBoostTimerService()
+        self.archive = CampRankArchiveService(db=self.db)
+        self.store = CampStrategyStoreService(
+            db=self.db,
+            scatter_guard=self.scatter,
+            cutoff_timer=self.timer,
+            rank_archive=self.archive,
+        )
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def test_single_anomaly_does_not_switch_strategy(self) -> None:
+        """One anomalous session must not flip the active revision to fallback."""
+        initial = self.store.get_active_strategy()
+        result = self.store.ensure_conservative_fallback("single_blip")
+        self.assertIsNone(result)
+        self.assertEqual(self.store.get_active_strategy().revision, initial.revision)
+        self.assertEqual(self.store.consecutive_anomalies, 1)
+
+    def test_healthy_session_resets_anomaly_streak(self) -> None:
+        """A healthy session clears the streak so scattered blips never confirm."""
+        self.store.observe_session_anomaly(True)
+        self.store.observe_session_anomaly(False)
+        self.assertEqual(self.store.consecutive_anomalies, 0)
+        self.assertIsNone(self.store.ensure_conservative_fallback("isolated"))
+        self.assertEqual(self.store.get_active_strategy().revision, 1)
+
+    def test_consecutive_anomalies_confirm_single_fallback_revision(self) -> None:
+        """Two consecutive anomalies switch once; further anomalies publish no new revision."""
+        initial = self.store.get_active_strategy()
+        self.assertIsNone(self.store.ensure_conservative_fallback("first"))
+        record, receipt = self.store.ensure_conservative_fallback("second")
+        self.assertEqual(record.revision, 2)
+        self.assertNotEqual(record.config_hash, initial.config_hash)
+        self.assertTrue(receipt.is_circuit_break)
+        self.assertEqual(self.scatter.config_hash, record.config_hash)
+
+        # Already conservative: confirmed again but publishes nothing new.
+        again = self.store.ensure_conservative_fallback("third")
+        self.assertIsNotNone(again)
+        self.assertEqual(again[0].revision, 2)
+        self.assertEqual(len(self.store.list_revisions(limit=10)), 2)

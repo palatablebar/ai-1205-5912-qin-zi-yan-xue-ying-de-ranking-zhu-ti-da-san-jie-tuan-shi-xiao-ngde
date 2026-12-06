@@ -16,11 +16,46 @@ from study_camp_rank.camp_strategy_store import (
     CampStrategyStoreService,
     StrategyPublishRequest,
 )
+from study_camp_rank.camp_strategy_store.circuit_breaker import CircuitBreakerPolicy
 from study_camp_rank.core.camp_wal_db import CampWalDatabase, OptimisticLockError
 from study_camp_rank.cutoff_boost_timer import CutoffBoostTimerService
+from study_camp_rank.cutoff_boost_timer.contracts import CutoffBoostBatch, CutoffBoostedCamp
 from study_camp_rank.group_seat_conserver import GroupSeatConserverService
+from study_camp_rank.group_seat_conserver.contracts import SeatConserverConfig
 from study_camp_rank.parent_click_estimator import ParentClickEstimatorService
+from study_camp_rank.parent_click_estimator.contracts import EstimatorConfig
 from study_camp_rank.subject_scatter_guard import SubjectScatterGuardService
+
+
+def _downgrade_boosted_scores(batch: CutoffBoostBatch) -> CutoffBoostBatch:
+    """Rebuild a cutoff batch with urgency boosts damped for an unconfirmed anomaly."""
+    damped_eligible = tuple(
+        CutoffBoostedCamp(
+            estimated=item.estimated,
+            window_status=item.window_status,
+            eligible=item.eligible,
+            seconds_to_cutoff=item.seconds_to_cutoff,
+            urgency_boost=round(item.urgency_boost * 0.25, 6),
+            near_group_boost=round(item.near_group_boost * 0.25, 6),
+            scarcity_boost=round(item.scarcity_boost * 0.25, 6),
+            total_boost=round(item.total_boost * 0.25, 6),
+            boosted_score=round(item.estimated.estimator_score + item.total_boost * 0.25, 6),
+            config_hash=item.config_hash,
+        )
+        for item in batch.eligible_items
+    )
+    damped_eligible = tuple(
+        sorted(damped_eligible, key=lambda e: (-e.boosted_score, e.seconds_to_cutoff, e.camp_id))
+    )
+    return CutoffBoostBatch(
+        eligible_items=damped_eligible,
+        excluded_items=batch.excluded_items,
+        config_hash=batch.config_hash,
+        cache_hits=batch.cache_hits,
+        cache_misses=batch.cache_misses,
+        degraded_mode=batch.degraded_mode,
+        degraded_reason=batch.degraded_reason,
+    )
 
 
 def resolve_project_root() -> Path:
@@ -53,8 +88,25 @@ class CampRerankRuntime:
             cutoff_timer=self.cutoff_timer,
             rank_archive=self.rank_archive,
             defaults_path=defaults_path,
+            circuit_policy=self._load_circuit_policy(policies_path),
         )
         self._sync_unsubscribed_modules()
+
+    @staticmethod
+    def _load_circuit_policy(policies_path: Path) -> CircuitBreakerPolicy:
+        policy = CircuitBreakerPolicy()
+        try:
+            data = json.loads(policies_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return policy
+        block = data.get("circuit_breaker") if isinstance(data, dict) else None
+        if isinstance(block, dict):
+            raw = block.get("confirm_consecutive_sessions", policy.confirm_consecutive_sessions)
+            try:
+                return CircuitBreakerPolicy(confirm_consecutive_sessions=int(raw))
+            except (TypeError, ValueError):
+                return policy
+        return policy
 
     def _sync_unsubscribed_modules(self) -> None:
         active = self.strategy_store.get_active_strategy()
@@ -71,26 +123,72 @@ class CampRerankRuntime:
         raw_session: dict[str, Any] | None = None,
         export_snapshot_path: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Execute full M1 -> M2 -> M4 -> M5 -> M3 -> M7 pipeline."""
-        self._sync_unsubscribed_modules()
+        """Execute full M1 -> M2 -> M4 -> M5 -> M3 -> M7 pipeline on one pinned snapshot."""
         session = self.encoder.encode_session(raw_session)
         encoded = self.encoder.encode_catalog(raw_camps)
-        estimated = self.estimator.estimate(encoded, session)
 
+        # Snapshot the active strategy once so scoring, reranking, and archiving of
+        # this slate all use the same version even if a publish lands mid-request.
+        active = self.strategy_store.get_active_strategy()
+        snapshot = self.strategy_store.resolve_snapshot(active)
+        est_config = self.estimator.resolve_config(
+            active.params.get("estimator", {}), base=EstimatorConfig()
+        )
+        seat_config = self.seat_conserver.resolve_config(
+            active.params.get("seat_conserver", {}), base=SeatConserverConfig()
+        )
+        estimated = self.estimator.estimate(encoded, session, config=est_config)
+
+        # Effective per-request version; the active revision is a separate concept
+        # that only advances when the breaker is actually confirmed.
+        config_hash = snapshot["config_hash"]
+        strategy_revision = snapshot["revision"]
+        effective_downgrade = False
         circuit_receipt = None
         if estimated.circuit_tripped:
-            _, circuit_receipt = self.strategy_store.trigger_circuit_breaker(
+            controlled = self.strategy_store.ensure_conservative_fallback(
                 reason=f"ood_ratio={estimated.ood_ratio}"
             )
+            if controlled is not None:
+                _, circuit_receipt = controlled
+                # Switch to the freshly broadcast fallback within this same request.
+                active = self.strategy_store.get_active_strategy()
+                snapshot = self.strategy_store.resolve_snapshot(active)
+                config_hash = snapshot["config_hash"]
+                strategy_revision = snapshot["revision"]
+                effective_downgrade = True
+            else:
+                # Unconfirmed single anomaly: keep the revision, but down-rank this
+                # session's boosted scores so one bad batch cannot over-promote oddity.
+                effective_downgrade = True
+        else:
+            # A healthy session breaks the anomaly streak so isolated blips never
+            # bleed the fallback strategy into later normal traffic.
+            self.strategy_store.observe_session_anomaly(False)
 
-        cutoff_batch = self.cutoff_timer.evaluate_batch(estimated, session)
-        quota_plan = self.seat_conserver.plan_quotas(cutoff_batch, session)
-        scattered = self.scatter_guard.rerank(cutoff_batch, quota_plan)
+        cutoff_batch = self.cutoff_timer.evaluate_batch_with_config(
+            estimated,
+            session,
+            config=snapshot["cutoff_config"],
+            config_hash=config_hash,
+        )
+        effective_cutoff = cutoff_batch
+        if effective_downgrade and circuit_receipt is None:
+            effective_cutoff = _downgrade_boosted_scores(cutoff_batch)
+        quota_plan = self.seat_conserver.plan_quotas(effective_cutoff, session, config=seat_config)
+        scattered = self.scatter_guard.rerank_with_config(
+            effective_cutoff,
+            quota_plan,
+            config=snapshot["scatter_config"],
+            config_hash=config_hash,
+        )
         archive_entry = self.rank_archive.archive_rerank(
             session=session,
-            cutoff_batch=cutoff_batch,
+            cutoff_batch=effective_cutoff,
             quota_plan=quota_plan,
             scattered_slate=scattered,
+            strategy_revision=strategy_revision,
+            config_hash=config_hash,
         )
 
         snapshot_file: str | None = None
@@ -110,6 +208,8 @@ class CampRerankRuntime:
             "valid_count": encoded.valid_count,
             "rejected_count": encoded.rejected_count,
             "excluded_expired_count": archive_entry.excluded_expired_count,
+            "scored_count": estimated.scored_count,
+            "unscored_count": estimated.unscored_count,
             "ood_rejected_count": estimated.ood_count,
             "circuit_tripped": estimated.circuit_tripped,
             "circuit_receipt": circuit_receipt.to_dict() if circuit_receipt else None,

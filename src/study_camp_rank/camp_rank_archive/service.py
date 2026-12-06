@@ -72,19 +72,28 @@ class CampRankArchiveService:
         cutoff_batch: CutoffBoostBatch,
         quota_plan: SubjectQuotaPlan,
         scattered_slate: ScatteredSlateResult,
+        strategy_revision: int | None = None,
+        config_hash: str | None = None,
     ) -> CampRankArchiveEntry:
-        """Verify config_hash consistency and persist the rerank audit entry."""
-        if self._strict_hash_check and scattered_slate.config_hash != self._config_hash:
+        """Verify config_hash consistency and persist the rerank audit entry.
+
+        Pass ``strategy_revision``/``config_hash`` to archive the exact version the
+        slate was built with; omitted, the currently broadcast active version is used.
+        """
+        slate_hash = scattered_slate.config_hash
+        entry_hash = config_hash if config_hash is not None else self._config_hash
+        entry_revision = self._strategy_revision if strategy_revision is None else int(strategy_revision)
+        if self._strict_hash_check and entry_hash != slate_hash:
             raise ConfigHashMismatchError(
-                f"Slate config_hash {scattered_slate.config_hash!r} does not match active {self._config_hash!r}"
+                f"Slate config_hash {slate_hash!r} does not match archive config_hash {entry_hash!r}"
             )
         entry = build_archive_entry(
             session=session,
             cutoff_batch=cutoff_batch,
             quota_plan=quota_plan,
             scattered_slate=scattered_slate,
-            strategy_revision=self._strategy_revision,
-            active_config_hash=self._config_hash,
+            strategy_revision=entry_revision,
+            active_config_hash=entry_hash,
         )
         return self._repo.save_entry(entry)
 

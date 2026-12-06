@@ -158,3 +158,67 @@ class TestParentClickEstimator(unittest.TestCase):
         res = self.estimator.estimate(batch, self.session)
         mean_snips = sum(item.snips_weight for item in res.items) / len(res.items)
         self.assertAlmostEqual(mean_snips, 1.0, places=4)
+
+
+class TestEstimatorPrecisionExclusion(unittest.TestCase):
+    """Expired/not-open/sold-out camps must not be precision-scored or trip the breaker."""
+
+    def setUp(self) -> None:
+        self.encoder = CampProfileEncoderService()
+        self.estimator = ParentClickEstimatorService()
+        self.session = self.encoder.encode_session(
+            {"session_id": "S-EXCL", "query_now_ts": "2026-12-05T10:00:00Z", "slate_size": 4}
+        )
+
+    def _camp(self, camp_id: str, **overrides):
+        base = {
+            "camp_id": camp_id,
+            "subject_theme": "astronomy",
+            "age_band": "7-9",
+            "remaining_seats": 3,
+            "open_ts": "2026-12-01T00:00:00Z",
+            "cutoff_ts": "2026-12-05T14:00:00Z",
+            "price_yuan": 450.0,
+        }
+        base.update(overrides)
+        return base
+
+    def test_expired_and_sold_out_excluded_from_scores_and_ood_ratio(self) -> None:
+        """Unbookable camps are unscored and never counted in the OOD circuit ratio."""
+        batch = self.encoder.encode_catalog(
+            [
+                self._camp("OK-1"),
+                # Expired but with extreme OOD features: must not inflate ood_ratio.
+                self._camp(
+                    "EXPIRED-OOD",
+                    cutoff_ts="2026-12-05T09:59:59Z",
+                    price_yuan=19500.0,
+                    historical_ctr=0.97,
+                ),
+                self._camp("SOLD-OUT", remaining_seats=0),
+                self._camp("NOT-OPEN", open_ts="2026-12-05T12:00:00Z"),
+            ]
+        )
+        res = self.estimator.estimate(batch, self.session)
+        scored_ids = {item.profile.camp_id for item in res.items}
+        self.assertEqual(scored_ids, {"OK-1"})
+        self.assertEqual(res.scored_count, 1)
+        self.assertEqual(res.unscored_count, 3)
+        self.assertEqual(res.ood_count, 0)
+        self.assertEqual(res.ood_ratio, 0.0)
+        self.assertFalse(res.circuit_tripped)
+
+    def test_only_unbookable_candidates_degrade_without_circuit(self) -> None:
+        """A slate with nothing bookable degrades but does not trip a fallback switch."""
+        batch = self.encoder.encode_catalog(
+            [
+                self._camp("EXPIRED", cutoff_ts="2026-12-05T09:00:00Z", price_yuan=19500.0),
+                self._camp("SOLD-OUT", remaining_seats=0),
+            ]
+        )
+        res = self.estimator.estimate(batch, self.session)
+        self.assertEqual(res.items, ())
+        self.assertFalse(res.circuit_tripped)
+        self.assertTrue(res.degraded_mode)
+        self.assertEqual(res.degraded_reason, "no_bookable_candidates")
+        self.assertEqual(res.unscored_count, 2)

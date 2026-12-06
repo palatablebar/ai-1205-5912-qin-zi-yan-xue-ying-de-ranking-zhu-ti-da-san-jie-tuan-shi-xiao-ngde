@@ -13,6 +13,22 @@ from study_camp_rank.group_seat_conserver.contracts import (
 from study_camp_rank.group_seat_conserver.seat_allocator import allocate_subject_quotas
 
 
+def resolve_seat_config(base: SeatConserverConfig, raw_params: dict[str, Any]) -> SeatConserverConfig:
+    """Merge a strategy parameter patch into a validated frozen seat config."""
+    weights = dict(base.subject_weights)
+    raw_weights = raw_params.get("subject_weights")
+    if isinstance(raw_weights, dict):
+        for k, v in raw_weights.items():
+            weights[str(k)] = max(0.01, float(v))
+    floor_val = max(0, int(raw_params.get("default_min_floor", base.default_min_floor)))
+    cap_val = max(1, int(raw_params.get("default_max_cap", base.default_max_cap)))
+    return SeatConserverConfig(
+        default_min_floor=floor_val,
+        default_max_cap=cap_val,
+        subject_weights=weights,
+    )
+
+
 class GroupSeatConserverService:
     """Computes quota-conserving subject slot allocations for parent camp slates."""
 
@@ -23,32 +39,30 @@ class GroupSeatConserverService:
     def config(self) -> SeatConserverConfig:
         return self._config
 
+    def resolve_config(
+        self,
+        raw_params: dict[str, Any],
+        base: SeatConserverConfig | None = None,
+    ) -> SeatConserverConfig:
+        """Return an immutable seat config without mutating this service."""
+        return resolve_seat_config(base or self._config, raw_params)
+
     def update_config(self, raw_params: dict[str, Any]) -> SeatConserverConfig:
         """Apply updated quota floor, cap, and subject weights."""
-        weights = dict(self._config.subject_weights)
-        raw_weights = raw_params.get("subject_weights")
-        if isinstance(raw_weights, dict):
-            for k, v in raw_weights.items():
-                weights[str(k)] = max(0.01, float(v))
-        floor_val = max(0, int(raw_params.get("default_min_floor", self._config.default_min_floor)))
-        cap_val = max(1, int(raw_params.get("default_max_cap", self._config.default_max_cap)))
-        self._config = SeatConserverConfig(
-            default_min_floor=floor_val,
-            default_max_cap=cap_val,
-            subject_weights=weights,
-        )
+        self._config = resolve_seat_config(self._config, raw_params)
         return self._config
 
     def plan_quotas(
         self,
         cutoff_batch: CutoffBoostBatch,
         session: ParentSessionContext,
+        config: SeatConserverConfig | None = None,
     ) -> SubjectQuotaPlan:
         """Compute Largest Remainder subject quota plan for eligible camps."""
         return allocate_subject_quotas(
             eligible_camps=cutoff_batch.eligible_items,
             requested_slate_size=session.slate_size,
-            config=self._config,
+            config=config or self._config,
             preferred_subjects=session.preferred_subjects,
         )
 

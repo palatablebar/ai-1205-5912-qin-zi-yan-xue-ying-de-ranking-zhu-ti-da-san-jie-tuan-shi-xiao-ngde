@@ -7,14 +7,20 @@ from pathlib import Path
 from typing import Any
 
 from study_camp_rank.camp_rank_archive.service import CampRankArchiveService
+from study_camp_rank.camp_strategy_store.circuit_breaker import (
+    CircuitBreakerPolicy,
+    ConsecutiveAnomalyCircuitBreaker,
+)
 from study_camp_rank.camp_strategy_store.contracts import (
     StrategyBroadcastReceipt,
     StrategyPublishRequest,
     StrategyRevisionRecord,
 )
 from study_camp_rank.camp_strategy_store.strategy_wal_store import StrategyWalRepository
-from study_camp_rank.core.camp_wal_db import CampWalDatabase
+from study_camp_rank.core.camp_wal_db import CampWalDatabase, OptimisticLockError
+from study_camp_rank.cutoff_boost_timer.contracts import CutoffTimerConfig
 from study_camp_rank.cutoff_boost_timer.service import CutoffBoostTimerService
+from study_camp_rank.subject_scatter_guard.contracts import ScatterGuardConfig
 from study_camp_rank.subject_scatter_guard.service import SubjectScatterGuardService
 
 
@@ -38,11 +44,13 @@ class CampStrategyStoreService:
         cutoff_timer: CutoffBoostTimerService | None = None,
         rank_archive: CampRankArchiveService | None = None,
         defaults_path: str | Path | None = None,
+        circuit_policy: CircuitBreakerPolicy | None = None,
     ) -> None:
         self._repo = StrategyWalRepository(db)
         self._scatter_guard = scatter_guard
         self._cutoff_timer = cutoff_timer
         self._rank_archive = rank_archive
+        self._circuit_breaker = ConsecutiveAnomalyCircuitBreaker(circuit_policy)
         initial_defaults = self._load_defaults(defaults_path)
         seeded = self._repo.seed_if_empty(
             strategy_name=str(initial_defaults.get("strategy_name", "weekend_study_camp_v1")),
@@ -97,6 +105,57 @@ class CampStrategyStoreService:
     def get_active_strategy(self) -> StrategyRevisionRecord:
         return self._repo.get_active()
 
+    def resolve_snapshot(
+        self,
+        record: StrategyRevisionRecord,
+        scatter_guard: SubjectScatterGuardService | None = None,
+        cutoff_timer: CutoffBoostTimerService | None = None,
+    ) -> dict[str, Any]:
+        """Derive validated per-module configs for one immutable strategy snapshot.
+
+        Building these from ``record`` (instead of the shared service state) lets a
+        single slate be scored, reranked, and archived with one consistent version
+        even while a concurrent publish mutates the live modules.
+        """
+        scatter_svc = scatter_guard or self._scatter_guard
+        cutoff_svc = cutoff_timer or self._cutoff_timer
+        scatter_params = record.params.get("scatter_guard", {})
+        cutoff_params = record.params.get("cutoff_timer", {})
+        snapshot: dict[str, Any] = {
+            "revision": record.revision,
+            "config_hash": record.config_hash,
+        }
+        # Resolve from pristine defaults (not the mutable live service config) so
+        # a concurrent publish in another thread cannot leak into this snapshot.
+        if scatter_svc is not None:
+            snapshot["scatter_config"] = scatter_svc.resolve_config(
+                scatter_params if isinstance(scatter_params, dict) else {},
+                base=ScatterGuardConfig(),
+            )
+        if cutoff_svc is not None:
+            snapshot["cutoff_config"] = cutoff_svc.resolve_config(
+                cutoff_params if isinstance(cutoff_params, dict) else {},
+                base=CutoffTimerConfig(),
+            )
+        return snapshot
+
+    @property
+    def consecutive_anomalies(self) -> int:
+        return self._circuit_breaker.consecutive_anomalies
+
+    def observe_session_anomaly(self, anomalous: bool) -> bool:
+        """Feed one session outcome into the breaker; return True when fallback confirmed."""
+        return self._circuit_breaker.observe(anomalous)
+
+    def ensure_conservative_fallback(
+        self,
+        reason: str,
+    ) -> tuple[StrategyRevisionRecord, StrategyBroadcastReceipt] | None:
+        """Trigger the fallback only when consecutive anomalies confirm a real burst."""
+        if not self.observe_session_anomaly(True):
+            return None
+        return self.trigger_circuit_breaker(reason)
+
     def list_revisions(self, limit: int = 20) -> list[StrategyRevisionRecord]:
         return self._repo.list_revisions(limit=limit)
 
@@ -132,32 +191,56 @@ class CampStrategyStoreService:
         receipt = self._broadcast(record, is_rollback=True, is_circuit_break=False)
         return record, receipt
 
-    def trigger_circuit_breaker(self, reason: str) -> tuple[StrategyRevisionRecord, StrategyBroadcastReceipt]:
-        """Switch to conservative fallback parameters when OOD ratio exceeds threshold."""
-        current = self._repo.get_active()
-        fallback_params = _deep_merge(
-            current.params,
-            {
-                "strategy_name": "safe_conservative_fallback",
-                "cutoff_timer": {
-                    "max_urgency_boost": 0.12,
-                    "near_group_boost": 0.08,
+    def trigger_circuit_breaker(
+        self,
+        reason: str,
+        max_attempts: int = 5,
+    ) -> tuple[StrategyRevisionRecord, StrategyBroadcastReceipt]:
+        """Switch to conservative fallback parameters when OOD ratio exceeds threshold.
+
+        Safe under concurrency: the expected revision is re-read on every attempt
+        (instead of trusting a stale snapshot), and once the fallback is already
+        active the call is idempotent and publishes no extra revision.
+        """
+        fallback_name = "safe_conservative_fallback"
+        last_error: OptimisticLockError | None = None
+        for _ in range(max(1, int(max_attempts))):
+            current = self._repo.get_active()
+            if current.strategy_name == fallback_name:
+                receipt = self._broadcast(current, is_rollback=False, is_circuit_break=True)
+                return current, receipt
+            fallback_params = _deep_merge(
+                current.params,
+                {
+                    "strategy_name": fallback_name,
+                    "cutoff_timer": {
+                        "max_urgency_boost": 0.12,
+                        "near_group_boost": 0.08,
+                    },
+                    "scatter_guard": {
+                        "scatter_window": 3,
+                        "repeat_penalty": 0.35,
+                    },
                 },
-                "scatter_guard": {
-                    "scatter_window": 3,
-                    "repeat_penalty": 0.35,
-                },
-            },
-        )
-        record = self._repo.publish_with_lock(
-            expected_version=current.revision,
-            strategy_name="safe_conservative_fallback",
-            params=fallback_params,
-            updated_by="circuit_breaker",
-            note=f"auto circuit break: {reason}",
-        )
-        receipt = self._broadcast(record, is_rollback=False, is_circuit_break=True)
-        return record, receipt
+            )
+            try:
+                record = self._repo.publish_with_lock(
+                    expected_version=current.revision,
+                    strategy_name=fallback_name,
+                    params=fallback_params,
+                    updated_by="circuit_breaker",
+                    note=f"auto circuit break: {reason}",
+                )
+            except OptimisticLockError as exc:
+                # Another thread advanced the revision (operator or peer breaker);
+                # re-read head and retry rather than surfacing a bogus conflict.
+                last_error = exc
+                continue
+            receipt = self._broadcast(record, is_rollback=False, is_circuit_break=True)
+            return record, receipt
+        if last_error is not None:
+            raise last_error
+        raise OptimisticLockError("Circuit breaker could not acquire strategy lock")
 
     def _broadcast(
         self,

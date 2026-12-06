@@ -38,6 +38,7 @@
   "circuit_breaker": {
     "max_ood_ratio": 0.65,
     "min_valid_candidates": 1,
+    "confirm_consecutive_sessions": 2,
     "fallback_strategy_name": "safe_conservative_fallback"
   }
 }
