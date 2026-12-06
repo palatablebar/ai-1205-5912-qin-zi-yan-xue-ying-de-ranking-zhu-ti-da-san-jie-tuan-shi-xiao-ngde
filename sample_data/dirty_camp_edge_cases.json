@@ -1,0 +1,78 @@
+{
+  "description": "Dirty and degraded camp payloads for robustness verification",
+  "reference_now_ts": "2026-12-05T10:00:00Z",
+  "empty_batch": [],
+  "dirty_camps": [
+    {
+      "camp_id": "",
+      "title": "缺失ID异常营地",
+      "subject_theme": "astronomy",
+      "age_band": "7-9",
+      "remaining_seats": 3,
+      "min_group_size": 8,
+      "enrolled_count": 5,
+      "open_ts": "2026-12-01T00:00:00Z",
+      "cutoff_ts": "2026-12-05T14:00:00Z",
+      "price_yuan": 380.0,
+      "base_quality": 0.8
+    },
+    {
+      "camp_id": "CAMP-DIRTY-NEG",
+      "title": "负余位异常营地",
+      "subject_theme": "natural_history",
+      "age_band": "7-9",
+      "remaining_seats": -4,
+      "min_group_size": 8,
+      "enrolled_count": 10,
+      "open_ts": "2026-12-01T00:00:00Z",
+      "cutoff_ts": "2026-12-05T14:00:00Z",
+      "price_yuan": 420.0,
+      "base_quality": 0.82
+    },
+    {
+      "camp_id": "CAMP-DIRTY-TIME",
+      "title": "起止时间倒挂营地",
+      "subject_theme": "intangible_heritage",
+      "age_band": "7-9",
+      "remaining_seats": 2,
+      "min_group_size": 8,
+      "enrolled_count": 6,
+      "open_ts": "2026-12-06T12:00:00Z",
+      "cutoff_ts": "2026-12-05T10:00:00Z",
+      "price_yuan": 350.0,
+      "base_quality": 0.75
+    },
+    {
+      "camp_id": "CAMP-DIRTY-OOD",
+      "title": "超高溢价OOD营地",
+      "subject_theme": "astronomy",
+      "age_band": "13-15",
+      "remaining_seats": 3,
+      "min_group_size": 6,
+      "enrolled_count": 5,
+      "open_ts": "2026-12-01T00:00:00Z",
+      "cutoff_ts": "2026-12-05T11:10:00Z",
+      "price_yuan": 18800.0,
+      "base_quality": 0.99,
+      "historical_ctr": 0.98,
+      "historical_group_cvr": 0.99,
+      "logged_position": 48
+    },
+    {
+      "camp_id": "CAMP-DIRTY-VALID-FALLBACK",
+      "title": "高噪但可恢复的植物标本研学营",
+      "subject_theme": "自然博物",
+      "age_band": "7-9",
+      "remaining_seats": 2,
+      "min_group_size": 8,
+      "enrolled_count": 7,
+      "open_ts": "2026-12-01T00:00:00Z",
+      "cutoff_ts": "2026-12-05T11:20:00Z",
+      "price_yuan": 410.0,
+      "base_quality": 0.84,
+      "historical_ctr": 0.19,
+      "historical_group_cvr": 0.37,
+      "logged_position": 18
+    }
+  ]
+}

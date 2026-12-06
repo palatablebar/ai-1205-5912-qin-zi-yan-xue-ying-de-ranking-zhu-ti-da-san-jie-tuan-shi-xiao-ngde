@@ -1,0 +1,26 @@
+{
+  "sessions": [
+    {
+      "session_id": "SES-20261205-001",
+      "parent_id": "P-88412",
+      "child_age": 8,
+      "preferred_age_band": "7-9",
+      "preferred_subjects": ["astronomy", "natural_history"],
+      "district": "海淀区",
+      "budget_yuan": 550.0,
+      "query_now_ts": "2026-12-05T10:00:00Z",
+      "slate_size": 8
+    },
+    {
+      "session_id": "SES-20261205-002",
+      "parent_id": "P-39104",
+      "child_age": 11,
+      "preferred_age_band": "10-12",
+      "preferred_subjects": ["field_robotics", "astronomy"],
+      "district": "朝阳区",
+      "budget_yuan": 600.0,
+      "query_now_ts": "2026-12-05T10:00:00Z",
+      "slate_size": 6
+    }
+  ]
+}

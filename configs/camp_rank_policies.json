@@ -1,0 +1,43 @@
+{
+  "valid_subjects": [
+    "astronomy",
+    "intangible_heritage",
+    "natural_history",
+    "field_robotics",
+    "marine_ecology"
+  ],
+  "subject_aliases": {
+    "天文科普": "astronomy",
+    "观星": "astronomy",
+    "非遗手作": "intangible_heritage",
+    "非遗": "intangible_heritage",
+    "自然博物": "natural_history",
+    "博物": "natural_history",
+    "田野科考": "field_robotics",
+    "工程科学": "field_robotics",
+    "海洋生物": "marine_ecology"
+  },
+  "valid_age_bands": [
+    "4-6",
+    "7-9",
+    "10-12",
+    "13-15"
+  ],
+  "price_bounds_yuan": {
+    "min": 39.0,
+    "max": 2800.0,
+    "mean": 468.0,
+    "std": 195.0
+  },
+  "quality_bounds": {
+    "min": 0.05,
+    "max": 1.0,
+    "mean": 0.78,
+    "std": 0.11
+  },
+  "circuit_breaker": {
+    "max_ood_ratio": 0.65,
+    "min_valid_candidates": 1,
+    "fallback_strategy_name": "safe_conservative_fallback"
+  }
+}

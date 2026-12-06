@@ -1,0 +1,21 @@
+services:
+  study-camp-rank:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${PORT:-18712}:8000"
+    environment:
+      PYTHONPATH: /app/src
+      CAMP_DB_PATH: /app/var/study_camp.db
+    volumes:
+      - study_camp_var:/app/var
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  study_camp_var:

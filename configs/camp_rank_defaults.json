@@ -1,0 +1,38 @@
+{
+  "strategy_name": "weekend_study_camp_v1",
+  "slate_size": 8,
+  "estimator": {
+    "temperature": 1.15,
+    "min_propensity_clip": 0.08,
+    "position_decay_alpha": 0.35,
+    "position_decay_gamma": 0.82,
+    "ctr_weight": 0.48,
+    "group_cvr_weight": 0.52,
+    "ood_z_threshold": 3.2,
+    "ood_prior_score": 0.18
+  },
+  "cutoff_timer": {
+    "urgent_horizon_sec": 7200,
+    "near_group_gap": 2,
+    "max_urgency_boost": 0.28,
+    "near_group_boost": 0.16,
+    "low_seat_threshold": 3
+  },
+  "scatter_guard": {
+    "scatter_window": 2,
+    "max_consecutive_same_subject": 1,
+    "repeat_penalty": 0.22,
+    "age_band_diversity_bonus": 0.05
+  },
+  "seat_conserver": {
+    "default_min_floor": 1,
+    "default_max_cap": 3,
+    "subject_weights": {
+      "astronomy": 0.24,
+      "intangible_heritage": 0.22,
+      "natural_history": 0.22,
+      "field_robotics": 0.17,
+      "marine_ecology": 0.15
+    }
+  }
+}
